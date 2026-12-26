@@ -6,6 +6,8 @@
 # Applies patches/<project path>/*.patch to the source tree (git am), once.
 # Optional <name>.variants/*.patch alternatives are probed with git apply --check
 # So ROM-specific variants are selected cleanly.
+# A project whose patch directory contains a .optional file is skipped when the
+# project is not part of the ROM tree (for example vendor/lineage vs vendor/neoteric).
 # Run by vendorsetup.sh at envsetup; --check only reports.
 
 set -u
@@ -148,6 +150,7 @@ printf '%s>> sm8850-common :: source patches (%s)%s\n' "$C_BOLD" "$MODE" "$C_RES
 applied_count=0
 unapplied_count=0
 failed_count=0
+skipped_count=0
 
 for patch in "${patches[@]}"; do
     rel="${patch#"${PATCHES_DIR}"/}"
@@ -156,6 +159,11 @@ for patch in "${patches[@]}"; do
     name="$(basename "$patch")"
 
     if ! git -C "$repo" rev-parse --git-dir > /dev/null 2>&1; then
+        if [ -f "$PATCHES_DIR/$repo_rel/.optional" ]; then
+            log_patch "[--]" "$C_CYAN" "$C_RESET" "$repo_rel" "Skipped (absent)" "$name"
+            skipped_count=$((skipped_count + 1))
+            continue
+        fi
         log_patch "[!]" "$C_ERR_RED" "$C_ERR_RESET" "$repo_rel" "Not a git repo" "$name" >&2
         failed_count=$((failed_count + 1))
         continue
@@ -201,23 +209,29 @@ for patch in "${patches[@]}"; do
     fi
 done
 
+active_count=$((total_count - skipped_count))
+skip_note=""
+if [ "$skipped_count" -gt 0 ]; then
+    skip_note=", $skipped_count skipped"
+fi
+
 if [ "$MODE" = "check" ]; then
     if [ "$unapplied_count" -gt 0 ] || [ "$failed_count" -gt 0 ]; then
-        printf '%s>> Warning: %s/%s applied, %s unapplied, %s failed%s\n' \
-            "$C_ERR_BOLD_RED" "$applied_count" "$total_count" "$unapplied_count" "$failed_count" "$C_ERR_RESET" >&2
+        printf '%s>> Warning: %s/%s applied, %s unapplied, %s failed%s%s\n' \
+            "$C_ERR_BOLD_RED" "$applied_count" "$active_count" "$unapplied_count" "$failed_count" "$skip_note" "$C_ERR_RESET" >&2
         exit 1
     fi
-    printf '%s>> Done: %s/%s applied%s\n' \
-        "${C_BOLD}${C_GREEN}" "$applied_count" "$total_count" "$C_RESET"
+    printf '%s>> Done: %s/%s applied%s%s\n' \
+        "${C_BOLD}${C_GREEN}" "$applied_count" "$active_count" "$skip_note" "$C_RESET"
     exit 0
 fi
 
 if [ "$failed_count" -gt 0 ]; then
-    printf '%s>> Warning: %s/%s applied, %s failed%s\n' \
-        "$C_ERR_BOLD_RED" "$applied_count" "$total_count" "$failed_count" "$C_ERR_RESET" >&2
+    printf '%s>> Warning: %s/%s applied, %s failed%s%s\n' \
+        "$C_ERR_BOLD_RED" "$applied_count" "$active_count" "$failed_count" "$skip_note" "$C_ERR_RESET" >&2
     exit 1
 fi
 
-printf '%s>> Done: %s/%s applied%s\n' \
-    "${C_BOLD}${C_GREEN}" "$applied_count" "$total_count" "$C_RESET"
+printf '%s>> Done: %s/%s applied%s%s\n' \
+    "${C_BOLD}${C_GREEN}" "$applied_count" "$active_count" "$skip_note" "$C_RESET"
 exit 0
