@@ -1,0 +1,67 @@
+From 7e873085bdbea105cbaad2d5487face8a511f87e Mon Sep 17 00:00:00 2001
+From: xorbidden <346448893+xorbidden@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:34:32 +0100
+Subject: [PATCH] kernel: Use prebuilt vendor modules with inline Kleaf GKI
+ builds
+
+A Kleaf GKI target builds the GKI kernel and system_dlkm modules only.
+When the device provides the stock vendor_dlkm modules as prebuilts,
+install those files in the inline kernel rule instead of deriving the
+vendor modules from the GKI output directory. Those prebuilt modules may
+depend on symbols exported by vendor_ramdisk modules loaded in an earlier
+partition, so use the non-strict depmod mode for them and keep only their
+own module dependencies in modules.dep.
+Use the built system_dlkm module list for the system_dlkm load list.
+---
+ build/tasks/kernel.mk | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/build/tasks/kernel.mk b/build/tasks/kernel.mk
+index cf5183e..533247d 100644
+--- a/build/tasks/kernel.mk
++++ b/build/tasks/kernel.mk
+@@ -392,6 +392,7 @@ ifneq ($(filter $(FULL_KERNEL_BUILD),true)$(TARGET_KERNEL_PLATFORM_TARGET),)
+ # $(6): suffix for output dir, needed for GKI modules usecase, empty otherwise
+ # $(7): partition image intermediates file list
+ # $(8): external dependency module intermediates dir
++# $(9): allow unresolved symbols (prebuilt modules may depend on other partitions)
+ # Depmod requires a well-formed kernel version so 0.0 is used as a placeholder.
+ define build-image-kernel-modules-lineage
+     mkdir -p $(2)/lib/modules$(6)
+@@ -400,12 +401,14 @@ define build-image-kernel-modules-lineage
+     mkdir -p $(4)/lib/modules/0.0/$(3)lib/modules$(6)
+     cp $(1) $(4)/lib/modules/0.0/$(3)lib/modules$(6)
+     if [ -n "$(8)" ]; then cp -r $(8) $(4)/lib/modules/0.0/; fi
+-    $(DEPMOD) -ae -F $(KERNEL_OUT)/System.map -b $(4) 0.0 2>$(4)/depmod_stderr
++    $(DEPMOD) $(if $(9),-a,-ae) -F $(KERNEL_OUT)/System.map -b $(4) 0.0 2>$(4)/depmod_stderr
+     cat $(4)/depmod_stderr >&2
+-    if { grep -q "needs unknown symbol" $(4)/depmod_stderr; }; then \
+-      echo "ERROR: kernel module(s) need unknown symbol(s)" >&2; \
+-      rm -f $(4)/depmod_stderr; \
+-      exit 1; \
++    if [ -z "$(9)" ]; then \
++      if { grep -q "needs unknown symbol" $(4)/depmod_stderr; }; then \
++        echo "ERROR: kernel module(s) need unknown symbol(s)" >&2; \
++        rm -f $(4)/depmod_stderr; \
++        exit 1; \
++      fi; \
+     fi
+     rm -f $(4)/depmod_stderr
+     sed -e 's/\(.*modules.*\):/\/\1:/g' -e 's/ \([^ ]*modules[^ ]*\)/ \/\1/g' $(4)/lib/modules/0.0/modules.dep > $(2)/lib/modules$(6)/modules.dep
+@@ -800,10 +803,10 @@ $(TARGET_PREBUILT_INT_KERNEL): $(DEPMOD) $(KERNEL_MODULES_PARTITION_FILE_LIST) $
+ 	)
+ 	$(if $(filter $(TARGET_KERNEL_MIXED_MODE),true),\
+ 		system_dlkm_modules=$$(awk -F'/' '{ print "$(KERNEL_OUT)/"$$NF }' $(KERNEL_OUT)/system_dlkm.modules.load); \
+-		($(call build-image-kernel-modules-lineage,$$system_dlkm_modules,$(SYSTEM_KERNEL_MODULES_OUT),$(SYSTEM_KERNEL_MODULE_MOUNTPOINT)/,$(SYSTEM_KERNEL_DEPMOD_STAGING_DIR),$(SYSTEM_KERNEL_MODULES_LOAD),,$(SYSTEM_KERNEL_MODULES_PARTITION_FILE_LIST),))\
++		($(call build-image-kernel-modules-lineage,$$system_dlkm_modules,$(SYSTEM_KERNEL_MODULES_OUT),$(SYSTEM_KERNEL_MODULE_MOUNTPOINT)/,$(SYSTEM_KERNEL_DEPMOD_STAGING_DIR),$$system_dlkm_modules,,$(SYSTEM_KERNEL_MODULES_PARTITION_FILE_LIST),))\
+ 	)
+-	vendor_modules=$$(comm -23 <(find $(KERNEL_OUT) -maxdepth 1 -type f -name '*.ko' | awk -F'/' '{ print $$NF }' | sort) <(awk -F'/' '{ print $$NF }' $(KERNEL_OUT)/system_dlkm.modules.load | sort) | sed 's|^|$(KERNEL_OUT)/|'); \
+-	($(call build-image-kernel-modules-lineage,$$vendor_modules,$(KERNEL_MODULES_OUT),$(KERNEL_MODULE_MOUNTPOINT)/,$(KERNEL_DEPMOD_STAGING_DIR),$(BOARD_VENDOR_KERNEL_MODULES_LOAD),,$(KERNEL_MODULES_PARTITION_FILE_LIST),$(SYSTEM_KERNEL_DEPMOD_STAGING_DIR)/lib/modules/0.0/$(SYSTEM_KERNEL_MODULE_MOUNTPOINT)))
++	vendor_modules="$(if $(TARGET_KERNEL_PREBUILT_VENDOR_MODULES),$(TARGET_KERNEL_PREBUILT_VENDOR_MODULES),$$(comm -23 <(find $(KERNEL_OUT) -maxdepth 1 -type f -name '*.ko' | awk -F'/' '{ print $$NF }' | sort) <(awk -F'/' '{ print $$NF }' $(KERNEL_OUT)/system_dlkm.modules.load | sort) | sed 's|^|$(KERNEL_OUT)/|'))"; \
++	($(call build-image-kernel-modules-lineage,$$vendor_modules,$(KERNEL_MODULES_OUT),$(KERNEL_MODULE_MOUNTPOINT)/,$(KERNEL_DEPMOD_STAGING_DIR),$(BOARD_VENDOR_KERNEL_MODULES_LOAD),,$(KERNEL_MODULES_PARTITION_FILE_LIST),$(if $(TARGET_KERNEL_PREBUILT_VENDOR_MODULES),,$(SYSTEM_KERNEL_DEPMOD_STAGING_DIR)/lib/modules/0.0/$(SYSTEM_KERNEL_MODULE_MOUNTPOINT)),$(if $(TARGET_KERNEL_PREBUILT_VENDOR_MODULES),true)))
+ 
+ ifeq ($(BOARD_INCLUDE_DTB_IN_BOOTIMG),true)
+ ifeq ($(BOARD_PREBUILT_DTBIMAGE_DIR),)
+-- 
+2.53.0
+
