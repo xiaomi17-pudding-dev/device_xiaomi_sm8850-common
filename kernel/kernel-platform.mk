@@ -8,8 +8,12 @@ $(error KERNEL_PREBUILT_DIR must be set by the device BoardConfig.mk)
 endif
 
 # Kernel headers
-TARGET_NO_KERNEL_OVERRIDE := true
-TARGET_KERNEL_SOURCE := $(KERNEL_PREBUILT_DIR)/kernel-headers
+TARGET_NO_KERNEL_OVERRIDE ?= true
+TARGET_KERNEL_SOURCE ?= $(KERNEL_PREBUILT_DIR)/kernel-headers
+
+ifneq ($(TARGET_KERNEL_PLATFORM_TARGET),)
+TARGET_PREBUILT_KERNEL_HEADERS := $(KERNEL_PREBUILT_DIR)/kernel-headers.tar.gz
+endif
 
 # DTB and DTBO
 BOARD_INCLUDE_DTB_IN_BOOTIMG := true
