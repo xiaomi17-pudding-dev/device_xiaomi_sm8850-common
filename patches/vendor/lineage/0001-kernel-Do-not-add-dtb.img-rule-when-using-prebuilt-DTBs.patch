@@ -1,0 +1,28 @@
+From 748b26521a1854f1f1038f4222e656180e49fe71 Mon Sep 17 00:00:00 2001
+From: xorbidden <346448893+xorbidden@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 21:12:26 +0100
+Subject: [PATCH] kernel: Do not add dtb.img rule when using prebuilt DTBs
+
+The inline Kleaf kernel platform still takes its DTBs from
+BOARD_PREBUILT_DTBIMAGE_DIR. build/make already turns that directory into
+the dtb.img rule, so skip the platform dtb.img rule when prebuilt DTBs are
+configured, like the full kernel build above already does.
+---
+ build/tasks/kernel.mk | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/build/tasks/kernel.mk b/build/tasks/kernel.mk
+index f35e47d..4745665 100644
+--- a/build/tasks/kernel.mk
++++ b/build/tasks/kernel.mk
+@@ -786,2 +786,3 @@ $(TARGET_PREBUILT_INT_KERNEL): $(DEPMOD) $(KERNEL_MODULES_PARTITION_FILE_LIST) $
+ ifeq ($(BOARD_INCLUDE_DTB_IN_BOOTIMG),true)
++ifeq ($(BOARD_PREBUILT_DTBIMAGE_DIR),)
+ $(INSTALLED_DTBIMAGE_TARGET): $(TARGET_PREBUILT_INT_KERNEL)
+@@ -794,2 +795,3 @@ $(INSTALLED_DTBIMAGE_TARGET): $(TARGET_PREBUILT_INT_KERNEL)
+ 	fi
++endif # !BOARD_PREBUILT_DTBIMAGE_DIR
+ endif
+-- 
+2.53.0
+
