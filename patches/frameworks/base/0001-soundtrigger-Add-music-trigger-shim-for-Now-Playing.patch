@@ -1,0 +1,836 @@
+From 006dade0a571fcfcdf88f134a1defe27b2cc5b50 Mon Sep 17 00:00:00 2001
+From: xorbidden <346448893+xorbidden@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:31:04 +0100
+Subject: [PATCH] soundtrigger: Add music trigger shim for Now Playing
+
+Android System Intelligence loads Google's music-detector model and sends
+it to the Qualcomm sound-trigger HAL. That HAL cannot execute the Pixel
+ADSP model and returns INTERNAL_ERROR, which SoundTriggerHalEnforcer
+treats as a HAL fault and reboots the sound-trigger/audio HAL on every
+retry.
+
+Intercept the three Google music UUIDs in a middleware wrapper around the
+HAL. Periodic mode (default) synthesizes the "music" trigger so ASI can
+run its own on-device matcher; acd mode backs the trigger with Qualcomm
+Acoustic Context Detection; off mode returns OPERATION_NOT_SUPPORTED.
+Other models, including the assistant hotword, pass through unchanged.
+Mode and timings can be overridden through Settings.Global or system
+properties.
+
+Change-Id: I77ce8c0873db7907ee8800fa35e2aec46d5204ea
+Signed-off-by: xorbidden <346448893+xorbidden@users.noreply.github.com>
+---
+ .../PuddingMusicTriggerHal.java               | 786 ++++++++++++++++++
+ .../SoundTriggerModule.java                   |   3 +-
+ 2 files changed, 788 insertions(+), 1 deletion(-)
+ create mode 100644 services/voiceinteraction/java/com/android/server/soundtrigger_middleware/PuddingMusicTriggerHal.java
+
+diff --git a/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/PuddingMusicTriggerHal.java b/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/PuddingMusicTriggerHal.java
+new file mode 100644
+index 000000000..89b17d083
+--- /dev/null
++++ b/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/PuddingMusicTriggerHal.java
+@@ -0,0 +1,786 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.soundtrigger_middleware;
++
++import android.app.ActivityThread;
++import android.content.Context;
++import android.media.audio.common.AudioChannelLayout;
++import android.media.audio.common.AudioConfig;
++import android.media.audio.common.AudioConfigBase;
++import android.media.audio.common.AudioFormatDescription;
++import android.media.audio.common.AudioFormatType;
++import android.media.audio.common.AudioOffloadInfo;
++import android.media.audio.common.PcmType;
++import android.media.soundtrigger.ModelParameterRange;
++import android.media.soundtrigger.PhraseRecognitionExtra;
++import android.media.soundtrigger.PhraseSoundModel;
++import android.media.soundtrigger.Properties;
++import android.media.soundtrigger.RecognitionConfig;
++import android.media.soundtrigger.RecognitionEvent;
++import android.media.soundtrigger.RecognitionStatus;
++import android.media.soundtrigger.SoundModel;
++import android.media.soundtrigger.SoundModelType;
++import android.media.soundtrigger.Status;
++import android.media.soundtrigger_middleware.PhraseRecognitionEventSys;
++import android.media.soundtrigger_middleware.RecognitionEventSys;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.IBinder;
++import android.os.ParcelFileDescriptor;
++import android.os.RemoteException;
++import android.os.SharedMemory;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.provider.Settings;
++import android.util.Slog;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * Sound-trigger middleware shim for Pixel "Now Playing" on non-Pixel Qualcomm devices.
++ *
++ * Android System Intelligence loads Google's music-detector sound model and hands it to the
++ * sound-trigger HAL. That model is executed by a Google ADSP module that only Pixel firmware
++ * contains. The Qualcomm sound-trigger HAL on this platform rejects the model with
++ * INTERNAL_ERROR, and SoundTriggerHalEnforcer responds to any HAL failure by rebooting the HAL,
++ * which also restarts the audio HAL. ASI retries every few seconds, so leaving the stock path in
++ * place breaks audio while Now Playing is enabled.
++ *
++ * This wrapper sits directly around the HAL and takes over the Google music UUIDs only:
++ *
++ *  - off: rejects the model with a recoverable OPERATION_NOT_SUPPORTED (default when an
++ *    unknown mode is configured), so the audio HAL is never rebooted;
++ *  - periodic: synthesizes a GENERIC "music" trigger on a timer, letting ASI capture audio and
++ *    run its own on-device matcher (proven path on this platform);
++ *  - acd: loads Qualcomm's Acoustic Context Detection model in place of Google's model and
++ *    translates its AMBIENCE_MUSIC context events into the "music"/"neg_music" payloads ASI
++ *    expects.
++ *
++ * Every other model, including the assistant hotword, is passed through untouched. The mode and
++ * timings are runtime system properties so they can be changed without a new build.
++ */
++final class PuddingMusicTriggerHal implements ISoundTriggerHal {
++    private static final String TAG = "PuddingMusicTrigger";
++
++    /** Google music-detector UUID used by ASI for the classic model. */
++    private static final String UUID_MUSIC_DETECTOR = "9f6ad62a-1f0b-11e7-87c5-40a8f03d3f15";
++    /** Alternate detector UUID ASI uses for the TFLite DSP model format. */
++    private static final String UUID_MUSIC_DETECTOR_TFLITE =
++            "6ac81359-2dc2-4fea-a0a0-bd378ed6da4f";
++    /** Optional "music break" companion model. */
++    private static final String UUID_MUSIC_BREAK = "12caddb1-acdb-4dce-8cb0-2e95a2313aee";
++    /** Qualcomm Acoustic Context Detection stream (QC_ACD in the PAL resource manager). */
++    private static final String UUID_QC_ACD = "4e93281b-296e-4d73-9833-2710c3c7c1db";
++    /** AMBIENCE_MUSIC context id in the stock resource manager XML and music.eai. */
++    private static final int ACD_CONTEXT_AMBIENCE_MUSIC = 0x08001336;
++
++    // st_param_key values in Qualcomm PAL SoundTriggerUtils.h.
++    private static final int ST_PARAM_KEY_CONTEXT_RECOGNITION_INFO = 5;
++    private static final int ST_PARAM_KEY_CONTEXT_EVENT_INFO = 6;
++    // AUDIO_CONTEXT_EVENT_TYPE values.
++    private static final int ACD_EVENT_STOPPED = 0;
++    private static final int ACD_EVENT_STARTED = 1;
++    private static final int ACD_EVENT_DETECTED = 2;
++    private static final int ACD_CFG_VERSION = 1;
++
++    private static final String SETTING_PREFIX = "pudding_nowplaying_";
++    private static final String PROP_MODE = "persist.sys.pudding.nowplaying.mode";
++    private static final String PROP_INTERVAL_S = "persist.sys.pudding.nowplaying.interval_s";
++    private static final String PROP_FIRST_DELAY_S =
++            "persist.sys.pudding.nowplaying.first_delay_s";
++    private static final String PROP_RETRIGGER_S = "persist.sys.pudding.nowplaying.retrigger_s";
++    private static final String PROP_MIN_GAP_S = "persist.sys.pudding.nowplaying.min_gap_s";
++    private static final String PROP_DEBOUNCE_MS = "persist.sys.pudding.nowplaying.debounce_ms";
++    private static final String PROP_ACD_THRESHOLD =
++            "persist.sys.pudding.nowplaying.acd_threshold";
++    private static final String PROP_ACD_STEP = "persist.sys.pudding.nowplaying.acd_step";
++    private static final String PROP_POLL = "persist.sys.pudding.nowplaying.poll";
++
++    private static final String MODE_OFF = "off";
++    private static final String MODE_ACD = "acd";
++    private static final String MODE_PERIODIC = "periodic";
++
++    private static final byte[] DATA_MUSIC = "music".getBytes(StandardCharsets.US_ASCII);
++    private static final byte[] DATA_NEG_MUSIC = "neg_music".getBytes(StandardCharsets.US_ASCII);
++
++    /** Synthetic model handles, kept far away from real HAL handles. */
++    private static final int SYNTHETIC_HANDLE_BASE = 0x50554400; // "PUD"
++
++    private final ISoundTriggerHal mUnderlying;
++    private final Object mLock = new Object();
++    private final Map<Integer, Model> mModels = new HashMap<>();
++    private HandlerThread mThread;
++    private Handler mHandler;
++    private int mNextHandle = SYNTHETIC_HANDLE_BASE;
++
++    private static final class Model {
++        final int handle;
++        final String uuid;
++        final boolean detector;
++        final boolean viaAcd;
++        final ModelCallback callback;
++        boolean armed;
++        boolean underlyingActive;
++        boolean music;
++        boolean everDelivered;
++        long lastDeliveryUptime;
++        int deliveries;
++
++        Model(int handle, String uuid, boolean detector, boolean viaAcd,
++                ModelCallback callback) {
++            this.handle = handle;
++            this.uuid = uuid;
++            this.detector = detector;
++            this.viaAcd = viaAcd;
++            this.callback = callback;
++        }
++    }
++
++    static ISoundTriggerHal wrap(ISoundTriggerHal underlying) {
++        return new PuddingMusicTriggerHal(underlying);
++    }
++
++    private PuddingMusicTriggerHal(ISoundTriggerHal underlying) {
++        mUnderlying = underlying;
++    }
++
++    // ---- configuration ---------------------------------------------------------------------
++
++    /** Read a Settings.Global override first (settable with `adb shell settings put global`). */
++    private static String configured(String suffix, String prop, String def) {
++        try {
++            ActivityThread thread = ActivityThread.currentActivityThread();
++            if (thread != null) {
++                Context context = thread.getSystemContext();
++                if (context != null) {
++                    String value = Settings.Global.getString(context.getContentResolver(),
++                            SETTING_PREFIX + suffix);
++                    if (value != null && !value.isEmpty()) {
++                        return value.trim();
++                    }
++                }
++            }
++        } catch (RuntimeException ignored) {
++            // Fall back to the system property / built-in default.
++        }
++        return SystemProperties.get(prop, def);
++    }
++
++    private static int configuredInt(String suffix, String prop, int def) {
++        String value = configured(suffix, prop, Integer.toString(def));
++        try {
++            return Integer.parseInt(value);
++        } catch (NumberFormatException e) {
++            return def;
++        }
++    }
++
++    private static String mode() {
++        String mode = configured("mode", PROP_MODE, MODE_PERIODIC)
++                .toLowerCase(Locale.ROOT);
++        if (MODE_OFF.equals(mode) || MODE_ACD.equals(mode) || MODE_PERIODIC.equals(mode)) {
++            return mode;
++        }
++        return MODE_OFF;
++    }
++
++    private static long seconds(String suffix, String prop, int defSeconds) {
++        return Math.max(1, configuredInt(suffix, prop, defSeconds)) * 1000L;
++    }
++
++    private static String normalize(String uuid) {
++        return uuid == null ? null : uuid.trim().toLowerCase(Locale.ROOT);
++    }
++
++    private static boolean isGoogleMusicUuid(String uuid) {
++        String u = normalize(uuid);
++        return UUID_MUSIC_DETECTOR.equals(u) || UUID_MUSIC_DETECTOR_TFLITE.equals(u)
++                || UUID_MUSIC_BREAK.equals(u);
++    }
++
++    private static boolean isDetectorUuid(String uuid) {
++        String u = normalize(uuid);
++        return UUID_MUSIC_DETECTOR.equals(u) || UUID_MUSIC_DETECTOR_TFLITE.equals(u);
++    }
++
++    private static boolean isMusicModel(SoundModel model) {
++        return isGoogleMusicUuid(model.uuid) || isGoogleMusicUuid(model.vendorUuid);
++    }
++
++    // ---- ISoundTriggerHal: pass-through ----------------------------------------------------
++
++    @Override
++    public Properties getProperties() {
++        return mUnderlying.getProperties();
++    }
++
++    @Override
++    public void registerCallback(GlobalCallback callback) {
++        mUnderlying.registerCallback(callback);
++    }
++
++    @Override
++    public int loadPhraseSoundModel(PhraseSoundModel soundModel, ModelCallback callback) {
++        return mUnderlying.loadPhraseSoundModel(soundModel, callback);
++    }
++
++    @Override
++    public String interfaceDescriptor() {
++        return mUnderlying.interfaceDescriptor();
++    }
++
++    @Override
++    public void linkToDeath(IBinder.DeathRecipient recipient) {
++        mUnderlying.linkToDeath(recipient);
++    }
++
++    @Override
++    public void unlinkToDeath(IBinder.DeathRecipient recipient) {
++        mUnderlying.unlinkToDeath(recipient);
++    }
++
++    @Override
++    public void flushCallbacks() {
++        mUnderlying.flushCallbacks();
++    }
++
++    @Override
++    public void clientAttached(IBinder token) {
++        mUnderlying.clientAttached(token);
++    }
++
++    @Override
++    public void clientDetached(IBinder token) {
++        mUnderlying.clientDetached(token);
++    }
++
++    @Override
++    public void reboot() {
++        mUnderlying.reboot();
++    }
++
++    @Override
++    public void detach() {
++        HandlerThread thread;
++        synchronized (mLock) {
++            mModels.clear();
++            thread = mThread;
++            mThread = null;
++            mHandler = null;
++        }
++        if (thread != null) {
++            thread.quitSafely();
++        }
++        mUnderlying.detach();
++    }
++
++    // ---- ISoundTriggerHal: intercepted models ----------------------------------------------
++
++    @Override
++    public int loadSoundModel(SoundModel soundModel, ModelCallback callback) {
++        if (!isMusicModel(soundModel)) {
++            return mUnderlying.loadSoundModel(soundModel, callback);
++        }
++        final String mode = mode();
++        final boolean detector = isDetectorUuid(soundModel.uuid);
++        Slog.i(TAG, "Intercepting Now Playing model " + soundModel.uuid + " (vendor "
++                + soundModel.vendorUuid + ", " + soundModel.dataSize + " bytes), mode=" + mode);
++        if (MODE_OFF.equals(mode)) {
++            // Never let an unsupported model reach the Qualcomm HAL: its failure makes the
++            // framework reboot the sound-trigger HAL and, with it, the audio HAL.
++            throw new RecoverableException(Status.OPERATION_NOT_SUPPORTED,
++                    "Now Playing music trigger is off (" + PROP_MODE + ")");
++        }
++        if (!detector || MODE_PERIODIC.equals(mode)) {
++            synchronized (mLock) {
++                int handle = mNextHandle++;
++                mModels.put(handle, new Model(handle, soundModel.uuid, detector, false, callback));
++                Slog.i(TAG, "Software model " + soundModel.uuid + " -> handle " + handle
++                        + (detector ? " (periodic trigger)" : " (music break, inert)"));
++                return handle;
++            }
++        }
++        // acd: load Qualcomm's context detector in place of the Google model.
++        SoundModel acdModel = new SoundModel();
++        acdModel.type = SoundModelType.GENERIC;
++        acdModel.uuid = soundModel.uuid;
++        acdModel.vendorUuid = UUID_QC_ACD;
++        byte[] opaque = new byte[16];
++        acdModel.data = toSharedMemory(opaque, "PuddingMusicTrigger ACD");
++        acdModel.dataSize = opaque.length;
++        final int handle;
++        try {
++            handle = mUnderlying.loadSoundModel(acdModel, new AcdCallback());
++        } catch (RuntimeException e) {
++            throw asRecoverable("QC ACD load failed", e);
++        }
++        synchronized (mLock) {
++            mModels.put(handle, new Model(handle, soundModel.uuid, true, true, callback));
++        }
++        Slog.i(TAG, "QC ACD music context loaded for " + soundModel.uuid + " -> handle " + handle);
++        return handle;
++    }
++
++    @Override
++    public void unloadSoundModel(int modelHandle) {
++        Model m;
++        synchronized (mLock) {
++            m = mModels.remove(modelHandle);
++        }
++        if (m == null) {
++            mUnderlying.unloadSoundModel(modelHandle);
++            return;
++        }
++        cancelTimers(m);
++        if (m.viaAcd) {
++            boolean active;
++            synchronized (m) {
++                active = m.underlyingActive;
++                m.underlyingActive = false;
++                m.armed = false;
++            }
++            if (active) {
++                try {
++                    mUnderlying.stopRecognition(modelHandle);
++                } catch (RuntimeException e) {
++                    Slog.w(TAG, "QC ACD stop before unload failed: " + e);
++                }
++            }
++            try {
++                mUnderlying.unloadSoundModel(modelHandle);
++            } catch (RuntimeException e) {
++                throw asRecoverable("QC ACD unload failed", e);
++            }
++        }
++        Slog.i(TAG, "Unloaded Now Playing model handle " + modelHandle);
++    }
++
++    @Override
++    public void startRecognition(int modelHandle, int deviceHandle, int ioHandle,
++            RecognitionConfig config) {
++        Model m = model(modelHandle);
++        if (m == null) {
++            mUnderlying.startRecognition(modelHandle, deviceHandle, ioHandle, config);
++            return;
++        }
++        boolean startUnderlying = false;
++        synchronized (m) {
++            m.armed = true;
++            if (m.viaAcd && !m.underlyingActive) {
++                startUnderlying = true;
++            }
++        }
++        if (startUnderlying) {
++            try {
++                mUnderlying.startRecognition(modelHandle, deviceHandle, ioHandle,
++                        acdRecognitionConfig());
++            } catch (RuntimeException e) {
++                synchronized (m) {
++                    m.armed = false;
++                }
++                throw asRecoverable("QC ACD start failed", e);
++            }
++            synchronized (m) {
++                m.underlyingActive = true;
++            }
++            Slog.i(TAG, "QC ACD music detection started for handle " + modelHandle
++                    + " (threshold " + acdThreshold() + ", step " + acdStep() + ")");
++        }
++        if (!m.detector) {
++            return; // music break companion model is inert
++        }
++        if (m.viaAcd) {
++            boolean music;
++            synchronized (m) {
++                music = m.music;
++            }
++            if (music) {
++                schedule(m, seconds("retrigger_s", PROP_RETRIGGER_S, 75), "acd-retrigger");
++            }
++        } else {
++            final boolean first;
++            synchronized (m) {
++                first = !m.everDelivered;
++            }
++            schedule(m, first ? seconds("first_delay_s", PROP_FIRST_DELAY_S, 15)
++                    : seconds("interval_s", PROP_INTERVAL_S, 90), "periodic");
++        }
++    }
++
++    @Override
++    public void stopRecognition(int modelHandle) {
++        Model m = model(modelHandle);
++        if (m == null) {
++            mUnderlying.stopRecognition(modelHandle);
++            return;
++        }
++        cancelTimers(m);
++        boolean stopUnderlying = false;
++        synchronized (m) {
++            m.armed = false;
++            if (m.viaAcd && m.underlyingActive) {
++                m.underlyingActive = false;
++                stopUnderlying = true;
++            }
++        }
++        if (stopUnderlying) {
++            try {
++                mUnderlying.stopRecognition(modelHandle);
++                Slog.i(TAG, "QC ACD music detection stopped for handle " + modelHandle);
++            } catch (RuntimeException e) {
++                throw asRecoverable("QC ACD stop failed", e);
++            }
++        }
++    }
++
++    @Override
++    public void forceRecognitionEvent(int modelHandle) {
++        Model m = model(modelHandle);
++        if (m == null) {
++            mUnderlying.forceRecognitionEvent(modelHandle);
++            return;
++        }
++        // ASI polls the model state on screen-on; the Qualcomm HAL does not implement this.
++        final boolean music = pollState(m);
++        Slog.i(TAG, "Model state poll for handle " + modelHandle + " -> "
++                + (music ? "music" : "neg_music"));
++        handler().post(() -> deliver(m, RecognitionStatus.FORCED, music));
++    }
++
++    @Override
++    public ModelParameterRange queryParameter(int modelHandle, int param) {
++        if (model(modelHandle) == null) {
++            return mUnderlying.queryParameter(modelHandle, param);
++        }
++        return null;
++    }
++
++    @Override
++    public int getModelParameter(int modelHandle, int param) {
++        if (model(modelHandle) == null) {
++            return mUnderlying.getModelParameter(modelHandle, param);
++        }
++        throw new RecoverableException(Status.OPERATION_NOT_SUPPORTED,
++                "Now Playing trigger has no model parameters");
++    }
++
++    @Override
++    public void setModelParameter(int modelHandle, int param, int value) {
++        if (model(modelHandle) == null) {
++            mUnderlying.setModelParameter(modelHandle, param, value);
++            return;
++        }
++        throw new RecoverableException(Status.OPERATION_NOT_SUPPORTED,
++                "Now Playing trigger has no model parameters");
++    }
++
++    // ---- Qualcomm ACD callbacks ------------------------------------------------------------
++
++    private final class AcdCallback implements ModelCallback {
++        @Override
++        public void recognitionCallback(int modelHandle, RecognitionEventSys eventSys) {
++            Model m = model(modelHandle);
++            if (m == null || eventSys == null || eventSys.recognitionEvent == null) {
++                return;
++            }
++            RecognitionEvent event = eventSys.recognitionEvent;
++            if (event.status == RecognitionStatus.ABORTED) {
++                Slog.w(TAG, "QC ACD recognition aborted for handle " + modelHandle);
++                cancelTimers(m);
++                synchronized (m) {
++                    m.underlyingActive = false;
++                    m.music = false;
++                }
++                // Let the framework / ASI re-arm, which restarts the ACD stream.
++                handler().post(() -> deliver(m, RecognitionStatus.ABORTED, false));
++                return;
++            }
++            if (event.status != RecognitionStatus.SUCCESS
++                    && event.status != RecognitionStatus.FORCED) {
++                return;
++            }
++            Boolean music = parseAcdMusic(event.data, acdThreshold());
++            if (music == null) {
++                Slog.d(TAG, "QC ACD event without the music context ("
++                        + (event.data == null ? 0 : event.data.length) + " bytes)");
++                return;
++            }
++            boolean deliverNow = false;
++            boolean keepTicking = false;
++            synchronized (m) {
++                boolean was = m.music;
++                m.music = music;
++                if (music) {
++                    long since = SystemClock.uptimeMillis() - m.lastDeliveryUptime;
++                    deliverNow = m.armed && (!was || !m.everDelivered
++                            || since >= seconds("min_gap_s", PROP_MIN_GAP_S, 30));
++                    keepTicking = m.armed && !deliverNow;
++                }
++            }
++            Slog.i(TAG, "QC ACD says " + (music ? "music" : "no music") + " for handle "
++                    + modelHandle + (deliverNow ? " -> trigger" : ""));
++            if (!music) {
++                cancelTimers(m);
++            } else if (deliverNow) {
++                schedule(m, Math.max(0, configuredInt("debounce_ms", PROP_DEBOUNCE_MS, 1500)),
++                        "acd-start");
++            } else if (keepTicking) {
++                schedule(m, seconds("retrigger_s", PROP_RETRIGGER_S, 75), "acd-retrigger");
++            }
++        }
++
++        @Override
++        public void phraseRecognitionCallback(int modelHandle, PhraseRecognitionEventSys event) {
++            // Never expected for a generic model.
++        }
++
++        @Override
++        public void modelUnloaded(int modelHandle) {
++            Model m;
++            synchronized (mLock) {
++                m = mModels.remove(modelHandle);
++            }
++            if (m != null) {
++                cancelTimers(m);
++                m.callback.modelUnloaded(modelHandle);
++            }
++        }
++    }
++
++    private static RecognitionConfig acdRecognitionConfig() {
++        RecognitionConfig config = new RecognitionConfig();
++        config.captureRequested = false;
++        config.phraseRecognitionExtras = new PhraseRecognitionExtra[0];
++        config.audioCapabilities = 0;
++        config.data = acdRecognitionData(ACD_CONTEXT_AMBIENCE_MUSIC, acdThreshold(), acdStep());
++        return config;
++    }
++
++    private static byte[] acdRecognitionData(int contextId, int threshold, int step) {
++        final int cfgBytes = 8 + 12; // acd_recognition_cfg + one acd_per_context_cfg
++        ByteBuffer b = ByteBuffer.allocate(8 + cfgBytes).order(ByteOrder.LITTLE_ENDIAN);
++        b.putInt(ST_PARAM_KEY_CONTEXT_RECOGNITION_INFO);
++        b.putInt(cfgBytes);
++        b.putInt(ACD_CFG_VERSION);
++        b.putInt(1);
++        b.putInt(contextId);
++        b.putInt(threshold);
++        b.putInt(step);
++        return b.array();
++    }
++
++    private static Boolean parseAcdMusic(byte[] data, int threshold) {
++        if (data == null || data.length < 8 + 16) {
++            return null;
++        }
++        ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
++        int key = b.getInt();
++        b.getInt(); // payload_size
++        if (key != ST_PARAM_KEY_CONTEXT_EVENT_INFO) {
++            return null;
++        }
++        b.getInt(); // acd_context_event.version
++        b.getLong(); // detection_ts
++        int contexts = b.getInt();
++        Boolean music = null;
++        for (int i = 0; i < contexts && b.remaining() >= 20; i++) {
++            int contextId = b.getInt();
++            int type = b.getInt();
++            int confidence = b.getInt();
++            b.getLong(); // per-context detection_ts
++            if (contextId != ACD_CONTEXT_AMBIENCE_MUSIC) {
++                continue;
++            }
++            Slog.i(TAG, "ACD AMBIENCE_MUSIC event type " + type + " confidence " + confidence);
++            switch (type) {
++                case ACD_EVENT_STARTED:
++                    music = Boolean.TRUE;
++                    break;
++                case ACD_EVENT_DETECTED:
++                    music = confidence >= threshold;
++                    break;
++                case ACD_EVENT_STOPPED:
++                default:
++                    music = Boolean.FALSE;
++                    break;
++            }
++        }
++        return music;
++    }
++
++    private static int acdThreshold() {
++        return Math.min(100, Math.max(0,
++                configuredInt("acd_threshold", PROP_ACD_THRESHOLD, 50)));
++    }
++
++    private static int acdStep() {
++        return Math.min(100, Math.max(1,
++                configuredInt("acd_step", PROP_ACD_STEP, 20)));
++    }
++
++    // ---- event delivery --------------------------------------------------------------------
++
++    private boolean pollState(Model m) {
++        String poll = configured("poll", PROP_POLL, "").toLowerCase(Locale.ROOT);
++        if ("music".equals(poll)) {
++            return true;
++        }
++        if ("neg_music".equals(poll)) {
++            return false;
++        }
++        if (!m.viaAcd) {
++            return true;
++        }
++        synchronized (m) {
++            return m.music;
++        }
++    }
++
++    private void schedule(Model m, long delayMs, String reason) {
++        Handler h = handler();
++        h.removeCallbacksAndMessages(m);
++        h.postDelayed(() -> {
++            boolean armed;
++            synchronized (m) {
++                armed = m.armed;
++            }
++            if (!armed || model(m.handle) != m) {
++                return;
++            }
++            Slog.i(TAG, "Raising music trigger for handle " + m.handle + " (" + reason + ")");
++            deliver(m, RecognitionStatus.SUCCESS, true);
++        }, m, delayMs);
++    }
++
++    private void cancelTimers(Model m) {
++        Handler h;
++        synchronized (mLock) {
++            h = mHandler;
++        }
++        if (h != null) {
++            h.removeCallbacksAndMessages(m);
++        }
++    }
++
++    private void deliver(Model m, int status, boolean music) {
++        deliverEvent(m, status, music ? DATA_MUSIC : DATA_NEG_MUSIC);
++    }
++
++    private void deliverEvent(Model m, int status, byte[] data) {
++        if (model(m.handle) != m) {
++            return;
++        }
++        RecognitionEvent event = new RecognitionEvent();
++        event.status = status;
++        event.type = SoundModelType.GENERIC;
++        event.captureAvailable = true;
++        event.captureDelayMs = 0;
++        event.capturePreambleMs = 0;
++        event.triggerInData = false;
++        event.audioConfig = audioConfig16kMono();
++        event.data = data;
++        // The enforcer only allows recognitionStillActive with SUCCESS or FORCED.
++        event.recognitionStillActive = status == RecognitionStatus.FORCED;
++        RecognitionEventSys sys = new RecognitionEventSys();
++        sys.recognitionEvent = event;
++        sys.halEventReceivedMillis = SystemClock.elapsedRealtimeNanos();
++        synchronized (m) {
++            if (status != RecognitionStatus.FORCED) {
++                if (!m.armed) {
++                    return;
++                }
++                m.armed = false;
++                m.everDelivered = true;
++                m.deliveries++;
++                m.lastDeliveryUptime = SystemClock.uptimeMillis();
++            }
++        }
++        try {
++            m.callback.recognitionCallback(m.handle, sys);
++        } catch (RuntimeException e) {
++            Slog.w(TAG, "Delivering Now Playing event failed: " + e);
++        }
++    }
++
++    private static AudioConfig audioConfig16kMono() {
++        AudioConfig config = new AudioConfig();
++        config.base = configBase16kMono();
++        config.offloadInfo = new AudioOffloadInfo();
++        config.offloadInfo.base = configBase16kMono();
++        config.frameCount = 0;
++        return config;
++    }
++
++    private static AudioConfigBase configBase16kMono() {
++        AudioConfigBase base = new AudioConfigBase();
++        base.sampleRate = 16000;
++        base.channelMask = AudioChannelLayout.layoutMask(AudioChannelLayout.LAYOUT_MONO);
++        base.format = new AudioFormatDescription();
++        base.format.type = AudioFormatType.PCM;
++        base.format.pcm = PcmType.INT_16_BIT;
++        base.format.encoding = "";
++        return base;
++    }
++
++    // ---- helpers ---------------------------------------------------------------------------
++
++    private Model model(int handle) {
++        synchronized (mLock) {
++            return mModels.get(handle);
++        }
++    }
++
++    private Handler handler() {
++        synchronized (mLock) {
++            if (mHandler == null) {
++                mThread = new HandlerThread(TAG);
++                mThread.start();
++                mHandler = new Handler(mThread.getLooper());
++            }
++            return mHandler;
++        }
++    }
++
++    /** Keep HAL death visible to the module; turn every other failure into a recoverable one. */
++    private static RuntimeException asRecoverable(String what, RuntimeException e) {
++        if (e instanceof RecoverableException || e.getCause() instanceof RemoteException) {
++            return e;
++        }
++        Slog.e(TAG, what + ": " + e);
++        return new RecoverableException(Status.INTERNAL_ERROR, what + ": " + e.getMessage());
++    }
++
++    private static ParcelFileDescriptor toSharedMemory(byte[] data, String name) {
++        try {
++            SharedMemory shmem = SharedMemory.create(name, data.length);
++            ByteBuffer buffer = shmem.mapReadWrite();
++            buffer.put(data);
++            SharedMemory.unmap(buffer);
++            ParcelFileDescriptor fd = shmem.getFdDup();
++            shmem.close();
++            return fd;
++        } catch (Exception e) {
++            throw new RecoverableException(Status.INTERNAL_ERROR,
++                    "shared memory for the ACD model: " + e);
++        }
++    }
++}
+diff --git a/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/SoundTriggerModule.java b/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/SoundTriggerModule.java
+index 93b3f8e9e..6f3c7b2fc 100644
+--- a/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/SoundTriggerModule.java
++++ b/services/voiceinteraction/java/com/android/server/soundtrigger_middleware/SoundTriggerModule.java
+@@ -173,7 +173,8 @@ class SoundTriggerModule implements IBinder.DeathRecipient, ISoundTriggerHal.Glo
+             try {
+                 mHalService = new SoundTriggerHalEnforcer(
+                         new SoundTriggerHalWatchdog(
+-                            new SoundTriggerDuplicateModelHandler(mHalFactory.create())));
++                            new SoundTriggerDuplicateModelHandler(
++                                PuddingMusicTriggerHal.wrap(mHalFactory.create()))));
+             } catch (RuntimeException e) {
+                 if (!(e.getCause() instanceof RemoteException)) {
+                     throw e;
+-- 
+2.53.0
+
