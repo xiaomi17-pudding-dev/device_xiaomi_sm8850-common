@@ -1,0 +1,36 @@
+From d5b2232d8ea57bfefb9dcdd837844e4d336fc49e Mon Sep 17 00:00:00 2001
+From: xorbidden <346448893+xorbidden@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:25:50 +0100
+Subject: [PATCH] rkpd_client: Do not wait for an unpublished service
+
+binder::get_interface() uses AServiceManager_getService(), which polls for
+five seconds when the service does not exist yet. The early boot boot-hash
+probe (AttestationUtils.initBootHash()) generates an attested TEE key before
+SystemServer starts RemoteProvisioningService, so every boot blocks in
+keystore2 waiting for remote_provisioning. Use check_interface() so the
+missing service fails immediately and keystore2 follows the existing
+non-RKP-only fallback to a factory attestation key; once SystemServer
+publishes the service, later lookups still succeed.
+
+Signed-off-by: xorbidden <346448893+xorbidden@users.noreply.github.com>
+Change-Id: Ic595e7d2548cdcb56c6a6752276a81ed2d86b621
+---
+ keystore2/rkpd_client/src/lib.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/keystore2/rkpd_client/src/lib.rs b/keystore2/rkpd_client/src/lib.rs
+index 73f53d6..2e2f48e 100644
+--- a/keystore2/rkpd_client/src/lib.rs
++++ b/keystore2/rkpd_client/src/lib.rs
+@@ -148,7 +148,7 @@ impl IGetRegistrationCallback for GetRegistrationCallback {
+ /// Make a new connection to a IRegistration service.
+ async fn get_rkpd_registration(rpc_name: &str) -> Result<binder::Strong<dyn IRegistration>> {
+     let remote_provisioning: Strong<dyn IRemoteProvisioning> =
+-        binder::get_interface("remote_provisioning")
++        binder::check_interface("remote_provisioning")
+             .map_err(Error::from)
+             .context(source_location_msg!("Trying to connect to IRemoteProvisioning service."))?;
+ 
+-- 
+2.53.0
+
