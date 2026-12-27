@@ -260,6 +260,7 @@
 /vendor/bin/exec-debug-diag\.sh u:object_r:vendor_qlogd_exec:s0
 /vendor/bin/hw/android\.hardware\.ir-service\.xiaomi       u:object_r:hal_ir_default_exec:s0
 /vendor/bin/hw/android\.hardware\.media\.c2-mi-service           u:object_r:mediacodec_exec:s0
+/vendor/bin/hw/vendor\.hardware\.media\.c2\.custom           u:object_r:mediacodec_exec:s0
 /vendor/bin/hw/vendor.xiaomi.hardware.uniperf-service u:object_r:hal_uniperf_default_exec:s0
 /vendor/bin/hw/vendor\.dolby\.dms\.service    u:object_r:hal_aidl_dms_default_exec:s0
 /vendor/bin/hw/vendor\.dolby\.media\.c2-default-service-dax            u:object_r:mediacodec_exec:s0
